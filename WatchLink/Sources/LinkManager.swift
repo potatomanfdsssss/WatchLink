@@ -3,12 +3,12 @@ import CoreBluetooth
 import UserNotifications
 import AVFoundation
 
-/// Connects to watch_kali.py over Bluetooth LE and turns its messages into
-/// on-screen alerts, notifications and (optionally) spoken alerts.
+/// Connects to watch_kali.py over Bluetooth LE and mirrors its terminal:
+/// status line, live table, and every alert.
 ///
 /// Background behaviour: the app declares the bluetooth-central background
 /// mode and uses state restoration, so iOS keeps the connection and wakes the
-/// app for each incoming alert even when it's not on screen.
+/// app for incoming data even when it's not on screen.
 final class LinkManager: NSObject, ObservableObject {
 
     // Must match PHONE_LINK_SERVICE_UUID / PHONE_LINK_ALERT_CHAR_UUID in watch_kali.py.
@@ -20,11 +20,12 @@ final class LinkManager: NSObject, ObservableObject {
     }
 
     @Published private(set) var linkState: LinkState = .searching
+    @Published private(set) var status = ScannerStatus()
+    @Published private(set) var lastHeard: Date?
+    @Published private(set) var rows: [TableRow] = []
     @Published private(set) var alerts: [AlertEvent] = []
-    @Published private(set) var lastHeartbeat: Date?
-    @Published private(set) var wifiStatus: String = "—"
-    @Published private(set) var bleStatus: String = "—"
-    @Published private(set) var detectionCount: Int = 0
+    @Published private(set) var flashTier: Tier?
+    @Published private(set) var flashUntil: Date = .distantPast
 
     @Published var voiceEnabled: Bool {
         didSet { UserDefaults.standard.set(voiceEnabled, forKey: "voiceEnabled") }
@@ -36,7 +37,11 @@ final class LinkManager: NSObject, ObservableObject {
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private let speech = AVSpeechSynthesizer()
-    private static let maxAlerts = 200
+    private var chunkBuffer = Data()
+    private var rowsByMac: [String: TableRow] = [:]
+    private var rowOrder: [String] = []
+    private static let maxAlerts = 500
+    private static let flashSeconds: TimeInterval = 3
 
     override init() {
         let defaults = UserDefaults.standard
@@ -69,10 +74,11 @@ final class LinkManager: NSObject, ObservableObject {
         alerts.removeAll()
     }
 
-    /// Plays a fake alert through the full path (list, notification, voice),
-    /// so sound and notifications can be checked without the scanner.
+    /// Plays a fake alert through the full path (list, flash, notification,
+    /// voice) so sound and notifications can be checked without the scanner.
     func sendTestAlert() {
-        handle(WireMessage(t: "HIGH", l: "Test alert", s: "TEST", x: nil, w: nil, b: nil, n: nil))
+        handleAlert(tier: .HIGH, label: "Test alert [this is only a test]", mac: "00:00:00:00:00:00",
+                    source: "TEST", detail: "RSSI -50")
     }
 
     // MARK: - Connection
@@ -92,45 +98,119 @@ final class LinkManager: NSObject, ObservableObject {
         peripheral = p
         p.delegate = self
         linkState = .connecting
+        chunkBuffer.removeAll()
         central.connect(p, options: nil)
+    }
+
+    // MARK: - Chunk reassembly
+
+    /// Each notification: 1 flag byte (bit0 first, bit1 last) + JSON bytes.
+    private func receiveChunk(_ data: Data) {
+        guard let flags = data.first else { return }
+        let body = data.dropFirst()
+        if flags & 0x01 != 0 {
+            chunkBuffer = Data(body)
+        } else if chunkBuffer.isEmpty {
+            return // missed the start of this message; wait for the next one
+        } else {
+            chunkBuffer.append(body)
+        }
+        if flags & 0x02 != 0 {
+            let complete = chunkBuffer
+            chunkBuffer.removeAll()
+            if let msg = try? JSONDecoder().decode(WireMessage.self, from: complete) {
+                handle(msg)
+            }
+        }
     }
 
     // MARK: - Messages
 
-    private func handle(_ data: Data) {
-        guard let msg = try? JSONDecoder().decode(WireMessage.self, from: data) else { return }
-        handle(msg)
+    private func handle(_ msg: WireMessage) {
+        lastHeard = Date()
+        switch msg.t {
+        case "S":
+            status = ScannerStatus(ble: msg.b ?? "—", bleDevices: msg.bn ?? 0,
+                                   wifi: msg.w ?? "—", wifiPackets: msg.wp ?? 0,
+                                   wifiDevices: msg.wn ?? 0, detections: msg.n ?? 0)
+        case "K":
+            rowOrder = msg.k ?? []
+            let keep = Set(rowOrder)
+            rowsByMac = rowsByMac.filter { keep.contains($0.key) }
+            publishRows()
+        case "R":
+            guard let mac = msg.m else { return }
+            var row = rowsByMac[mac] ?? TableRow(mac: mac)
+            row.source = msg.s ?? row.source
+            row.tier = Tier.from(msg.r)
+            row.label = msg.l ?? row.label
+            row.isBackground = (msg.g ?? 0) != 0
+            rowsByMac[mac] = row
+            if !rowOrder.contains(mac) { rowOrder.insert(mac, at: 0) }
+            publishRows()
+        case "P":
+            for item in msg.p ?? [] where item.count >= 4 {
+                let mac = item[0]
+                var row = rowsByMac[mac] ?? TableRow(mac: mac)
+                row.time = item[1]
+                row.rate = item[2]
+                row.detail = item[3]
+                rowsByMac[mac] = row
+            }
+            publishRows()
+        case "A":
+            handleAlert(tier: Tier.from(msg.r), label: msg.l ?? "Unknown device",
+                        mac: msg.m ?? "", source: msg.s ?? "", detail: msg.x ?? "")
+        default:
+            break
+        }
     }
 
-    private func handle(_ msg: WireMessage) {
-        if msg.t == "HB" {
-            lastHeartbeat = Date()
-            wifiStatus = msg.w ?? "—"
-            bleStatus = msg.b ?? "—"
-            detectionCount = msg.n ?? detectionCount
-            return
-        }
-        let tier = Tier(rawValue: msg.t) ?? .LOW
-        let event = AlertEvent(tier: tier,
-                               label: msg.l ?? "Unknown device",
-                               source: msg.s ?? "",
-                               detail: msg.x ?? "",
-                               date: Date())
+    private func publishRows() {
+        rows = rowOrder.compactMap { rowsByMac[$0] }
+    }
+
+    private func handleAlert(tier: Tier, label: String, mac: String, source: String, detail: String) {
+        let event = AlertEvent(tier: tier, label: label, mac: mac, source: source, detail: detail, date: Date())
         alerts.insert(event, at: 0)
         if alerts.count > Self.maxAlerts {
             alerts.removeLast(alerts.count - Self.maxAlerts)
         }
+        // Flash like the terminal does, but never let a lower tier replace a
+        // higher one that is still flashing.
+        let now = Date()
+        if now >= flashUntil || tier.rank >= (flashTier?.rank ?? 0) {
+            flashTier = tier
+            flashUntil = now.addingTimeInterval(Self.flashSeconds)
+        }
         guard tier.rank >= notifyThreshold.rank else { return }
         postNotification(event)
         if voiceEnabled {
-            speak("\(tier.title). \(event.label)")
+            speak("\(tier.title). \(Self.spokenLabel(label))")
         }
+    }
+
+    /// "Cradlepoint router [model IBR1700: FirstNet ...] [cluster ...]"
+    /// -> "Cradlepoint router, IBR1700". Full text is shown on screen; this
+    /// is just what gets read aloud.
+    static func spokenLabel(_ label: String) -> String {
+        let base = label.components(separatedBy: " [").first ?? label
+        for marker in ["[model ", "[hardware fingerprint: "] {
+            if let range = label.range(of: marker) {
+                let rest = label[range.upperBound...]
+                let model = rest.prefix(while: { $0.isLetter || $0.isNumber || $0 == "/" })
+                if !model.isEmpty && !base.contains(model) {
+                    return "\(base), \(model)"
+                }
+            }
+        }
+        return base
     }
 
     private func postNotification(_ event: AlertEvent) {
         let content = UNMutableNotificationContent()
-        content.title = event.tier.title
-        content.body = event.source.isEmpty ? event.label : "\(event.label) · \(event.source)"
+        content.title = "\(event.tier.title) · \(event.source)"
+        content.body = event.label
         content.sound = .default
         content.interruptionLevel = .active
         let request = UNNotificationRequest(identifier: event.id.uuidString, content: content, trigger: nil)
@@ -206,6 +286,7 @@ extension LinkManager: CBCentralManagerDelegate {
         // A pending connect never times out: iOS reconnects on its own as
         // soon as the scanner is back in range, even in the background.
         linkState = .connecting
+        chunkBuffer.removeAll()
         central.connect(peripheral, options: nil)
     }
 }
@@ -226,7 +307,7 @@ extension LinkManager: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
-        handle(data)
+        receiveChunk(data)
     }
 }
 

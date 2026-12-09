@@ -15,12 +15,13 @@ enum Tier: String, CaseIterable, Identifiable {
         }
     }
 
+    // Same colour logic as the terminal: LOW yellow, MED orange, HIGH red,
+    // ALERT/ESCALATION solid red.
     var color: Color {
         switch self {
-        case .LOW: return Palette.textMuted
-        case .MED: return Palette.info
-        case .HIGH: return Palette.caution
-        case .ALERT, .ESCALATION: return Palette.negative
+        case .LOW: return Palette.lowYellow
+        case .MED: return Palette.caution
+        case .HIGH, .ALERT, .ESCALATION: return Palette.negative
         }
     }
 
@@ -35,27 +36,66 @@ enum Tier: String, CaseIterable, Identifiable {
     }
 
     /// Tiers offered as the notification threshold.
-    static let thresholds: [Tier] = [.MED, .HIGH, .ALERT]
+    static let thresholds: [Tier] = [.LOW, .MED, .HIGH, .ALERT]
+
+    static func from(_ raw: String?) -> Tier {
+        Tier(rawValue: raw ?? "") ?? .LOW
+    }
 }
 
+/// One alert (a beep on the scanner).
 struct AlertEvent: Identifiable, Equatable {
     let id = UUID()
     let tier: Tier
     let label: String
+    let mac: String
     let source: String
     let detail: String
     let date: Date
 }
 
-/// Wire format from watch_kali.py (compact JSON, one per BLE notification).
-/// t = tier or "HB" (heartbeat); l = label; s = source; x = detail;
-/// w / b = WiFi / BLE scanner status (heartbeat only); n = detection count.
+/// One row of the scanner's "Confirmed Matches" table.
+struct TableRow: Identifiable, Equatable {
+    var id: String { mac }
+    let mac: String
+    var source: String = ""
+    var tier: Tier = .LOW
+    var label: String = ""
+    var isBackground: Bool = false
+    var time: String = ""
+    var rate: String = "—"
+    var detail: String = ""
+}
+
+/// Scanner status line (also the heartbeat).
+struct ScannerStatus: Equatable {
+    var ble: String = "—"
+    var bleDevices: Int = 0
+    var wifi: String = "—"
+    var wifiPackets: Int = 0
+    var wifiDevices: Int = 0
+    var detections: Int = 0
+}
+
+/// Wire format from watch_kali.py. All fields optional; "t" says which apply.
 struct WireMessage: Decodable {
     let t: String
-    let l: String?
-    let s: String?
-    let x: String?
-    let w: String?
+    // status
     let b: String?
+    let bn: Int?
+    let w: String?
+    let wp: Int?
+    let wn: Int?
     let n: Int?
+    // order
+    let k: [String]?
+    // row / alert
+    let m: String?
+    let s: String?
+    let r: String?
+    let l: String?
+    let g: Int?
+    let x: String?
+    // fast columns: [[mac, time, rate, detail]]
+    let p: [[String]]?
 }

@@ -28,6 +28,7 @@ enum Palette {
     static let accentBright  = Color(hex: 0xA435FF) // violet-bright
     static let positive      = Color(hex: 0x12A150)
     static let caution       = Color(hex: 0xE8950C)
+    static let lowYellow     = Color(hex: 0xE3C93B) // terminal's LOW yellow
     static let negative      = Color(hex: 0xE1453F)
     static let info          = Color(hex: 0x2A6CF0)
 }
