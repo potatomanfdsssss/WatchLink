@@ -1,0 +1,37 @@
+name: WatchLink
+options:
+  bundleIdPrefix: com.watchlink
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  WatchLink:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources
+        optional: true
+    info:
+      path: WatchLink-Info.plist
+      properties:
+        CFBundleDisplayName: Watch Link
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - bluetooth-central
+          - audio
+        NSBluetoothAlwaysUsageDescription: Receives alerts from your scanner over Bluetooth.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIUserInterfaceStyle: Dark
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.watchlink.app
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
